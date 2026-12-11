@@ -7804,7 +7804,7 @@ local function __AddFourLegacyCategories()
             { 
                 Key = "AKIF_OLD_ModMenu_Magic_Legs", 
                 UI = AliasMap.Slider, 
-                Text = "   Legs Damage (No need to change) @espakif", 
+                Text = "   Legs Damage (No need to change) @", 
                 ExpandHandle = "AKIF_OLD_ModMenu_Expert_Active", 
                 MinValue = 0, MaxValue = 100, min = 0, max = 100, 
                 GetFunc = function() return math.floor(((_G.LexusState.CustomTextData.MagicLegs or 1.0) / 5.0) * 100 + 0.5) end, 
@@ -7877,7 +7877,7 @@ local function __AddFourLegacyCategories()
         }
 
         local StackAKIFOldIpad = {
-                    { Key = "AKIF_OLD_ModMenu_Skin_Glider_TITLE6", UI = AliasMap.Title, Text = "- LUA PAK MOD DEVELOPMENT BY @espakif" },
+                    { Key = "AKIF_OLD_ModMenu_Skin_Glider_TITLE6", UI = AliasMap.Title, Text = "- LUA PAK MOD DEVELOPMENT BY @" },
                     { Key = "AKIF_OLD_ModMenu_165FPS", UI = AliasMap.Switcher, Text = "165 FPS Request (Device Dependent)", GetFunc = function() return _G.LexusConfig.UnlockFPS end, SetFunc = function(c,v) _G.LexusConfig.UnlockFPS = v; if v then _G.LexusState.GraphicsUnlocked = false end return true end },
                 }
 
@@ -8637,11 +8637,11 @@ local CONFIG = {
     BRAND_NAME      = "TeamESP VIP OFFICIAL",
     BRAND_SUB       = "PREMIUM ACCESS",
     SUPPORT_TEXT    = "Get Key / Support : WhatsApp",
-    WHATSAPP_URL    = "https://chat.whatsapp.com/BLP3aooHY4HFGru7wCNyJU",
+    WHATSAPP_URL    = "https://chat.whatsapp.com/",
     WHATSAPP_HANDLE = "WhatsApp Community",
-    DEVELOPER       = "@espakif",
+    DEVELOPER       = "@",
     FOOTER_LEFT     = "[+] 100% ID SAFE",
-    FOOTER_MID      = ">> OWNER @espakif",
+    FOOTER_MID      = ">> OWNER @",
     FOOTER_RIGHT    = "[*] PREMIUM VIP",
 }
 
@@ -10054,13 +10054,13 @@ local function ShowLexusVIPMenu()
 
         local function Step_ScamAlert()
             local title = "AKIF - WHATSAPP COMMUNITY"
-            local content = "AKIF MOD MENU\n=======================\nJOIN OUR WHATSAPP COMMUNITY\nhttps://chat.whatsapp.com/BLP3aooHY4HFGru7wCNyJU\nOWNER - AKIF\n======================="
+            local content = "AKIF MOD MENU\n=======================\nJOIN OUR WHATSAPP COMMUNITY\nhttps://chat.whatsapp.com/\nOWNER - AKIF\n======================="
             local btn1 = "JOIN"
             local btn2 = "CANCEL"
             Msg.Show(2, title, content,
                 function()
                     local okWeb, Web = pcall(require, "client.slua.logic.url.logic_webview_sdk")
-                    if okWeb and Web and Web.OpenURL then Web:OpenURL("https://chat.whatsapp.com/BLP3aooHY4HFGru7wCNyJU") end
+                    if okWeb and Web and Web.OpenURL then Web:OpenURL("https://chat.whatsapp.com/") end
                 end,
                 function() end, btn1, btn2)
             _G.LexusState.MenuStep = 99
@@ -10082,7 +10082,7 @@ local function ShowLexusVIPMenu()
         end
 
         local function Step_SelectLanguage()
-            Msg.Show(2, "AKIF - WHATSAPP COMMUNITY", "AKIF COMMUNITY\nJOIN OUR WHATSAPP GROUP\nhttps://chat.whatsapp.com/BLP3aooHY4HFGru7wCNyJU\nOWNER ---> AKIF",
+            Msg.Show(2, "AKIF - WHATSAPP COMMUNITY", "AKIF COMMUNITY\nJOIN OUR WHATSAPP GROUP\nhttps://chat.whatsapp.com/\nOWNER ---> AKIF",
             function()
                 _G.LexusLang = "EN"
                 Step_Welcome()
