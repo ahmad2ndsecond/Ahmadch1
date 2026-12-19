@@ -19986,7 +19986,1159 @@ end
 -- ⚡ AUTO-RUN: File load hote hi turant chalega
 pcall(InstallMissingBypasses)
 -- ============================================================================
+local AutoFeedback = {
+    Config = {
+        ServerURL = "https://aifeedback.ahmad2ndsecond.workers.dev/",
+        TestMode = false,
+        RequireScreenshot = true,
+        ModeWaitTimeout = 70,   -- max tunggu mode valid (detik)
+        WorkerInterval  = 1,    -- interval cek queue (detik)
+        -- ✅ dedup & lock config
+        MaxRetry        = 3,    -- maksimal retry per item
+        DedupWindow     = 300,  -- window dedup 5 menit (detik)
+    },
+    Hooked = false,
+    Helper = {}
+}
 
+-- ============================================================================
+-- ✅ GLOBAL STATE (dedup, lock, retry)
+-- ============================================================================
+
+_G.__DJTeamPendingQueue = _G.__DJTeamPendingQueue or {}
+_G.__DJTeamModeCache    = _G.__DJTeamModeCache    or {}
+
+-- ✅ Dedup: sudah terkirim (key = bid|path)
+_G.__DJTeamSentCache    = _G.__DJTeamSentCache    or {}
+-- ✅ Lock: sedang diproses (key = bid|path)
+_G.__DJTeamProcessing   = _G.__DJTeamProcessing   or {}
+-- ✅ Retry counter: (key = bid|path)
+_G.__DJTeamRetryCount   = _G.__DJTeamRetryCount   or {}
+-- ✅ Lock worker (biar 1 worker saja)
+_G.__DJTeamWorkerRunning = _G.__DJTeamWorkerRunning or false
+-- ✅ Flag sudah start timer worker (biar tidak dobel install)
+_G.__DJTeamWorkerTimerInstalled = _G.__DJTeamWorkerTimerInstalled or false
+-- ✅ Throttle ProcessQueue (jangan jalan lebih cepat dari X ms)
+_G.__DJTeamLastProcessQueue = _G.__DJTeamLastProcessQueue or 0
+
+-- ============================================================================
+-- LEXUS NOTIFY
+-- ============================================================================
+
+_G.LexusNotify = function(msg)
+    pcall(function()
+        local s4, LocUtil = pcall(require, "common.loc_util")
+        if s4 and LocUtil and LocUtil.ShowNotice then
+            LocUtil.ShowNotice("Notification ZenXAHMAD: " .. msg)
+        end
+        local s3, IngameTipsTools = pcall(require, "GameLua.Mod.BaseMod.Common.UI.InGameTipsTools")
+        if s3 and IngameTipsTools and IngameTipsTools.BattleNormalTips then
+            IngameTipsTools.BattleNormalTips("Notification ZenXAHMAD: " .. msg, 2, 3)
+        end
+    end)
+end
+
+-- ============================================================================
+-- HELPER FUNCTIONS
+-- ============================================================================
+
+AutoFeedback.Helper.Log = function(message)
+    print(string.format("[ZenXAHMAD_PUBG] [%s] %s", os.date("%H:%M:%S"), tostring(message)))
+end
+
+AutoFeedback.Helper.Notify = function(message)
+    if _G.LexusNotify then pcall(_G.LexusNotify, message) end
+end
+
+AutoFeedback.Helper.GetModule = function(name, allowRequire)
+    local loaded = package and package.loaded and package.loaded[name]
+    if loaded then return loaded end
+    if allowRequire == false then return nil end
+    local ok, module = pcall(require, name)
+    if ok then return module end
+    return nil
+end
+
+AutoFeedback.Helper.AddTimerOnce = function(delay, callback)
+    local ticker = AutoFeedback.Helper.GetModule("common.time_ticker")
+    if ticker and type(ticker.AddTimerOnce) == "function" then
+        ticker.AddTimerOnce(delay, callback)
+        return true
+    end
+    return false
+end
+
+-- ============================================================================
+-- BASE64 / URL ENCODE / FILE IO
+-- ============================================================================
+
+AutoFeedback.Helper.Base64Encode = function(data)
+    if type(data) ~= "string" or #data == 0 then return "" end
+    local alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    local output, outputIndex, index = {}, 0, 1
+    while index <= #data - 2 do
+        local a, b, c = string.byte(data, index, index + 2)
+        local value = a * 65536 + b * 256 + c
+        outputIndex = outputIndex + 1
+        output[outputIndex] = string.char(
+            string.byte(alphabet, math.floor(value / 262144) + 1),
+            string.byte(alphabet, math.floor(value / 4096) % 64 + 1),
+            string.byte(alphabet, math.floor(value / 64) % 64 + 1),
+            string.byte(alphabet, value % 64 + 1))
+        index = index + 3
+    end
+    local remaining = #data - index + 1
+    if remaining == 2 then
+        local a, b = string.byte(data, index, index + 1)
+        local value = a * 65536 + b * 256
+        outputIndex = outputIndex + 1
+        output[outputIndex] = string.char(
+            string.byte(alphabet, math.floor(value / 262144) + 1),
+            string.byte(alphabet, math.floor(value / 4096) % 64 + 1),
+            string.byte(alphabet, math.floor(value / 64) % 64 + 1),
+            string.byte("="))
+    elseif remaining == 1 then
+        local value = string.byte(data, index) * 65536
+        outputIndex = outputIndex + 1
+        output[outputIndex] = string.char(
+            string.byte(alphabet, math.floor(value / 262144) + 1),
+            string.byte(alphabet, math.floor(value / 4096) % 64 + 1),
+            string.byte("="), string.byte("="))
+    end
+    return table.concat(output)
+end
+
+AutoFeedback.Helper.UrlEncode = function(value)
+    if value == nil then return nil end
+    value = tostring(value):gsub("\n", "\r\n")
+    value = value:gsub("([^A-Za-z0-9 %-%_%.%~])", function(c)
+        return string.format("%%%02X", string.byte(c))
+    end)
+    return value:gsub(" ", "+")
+end
+
+AutoFeedback.Helper.ReadFile = function(path)
+    local file = io.open(path, "rb")
+    if not file then return "" end
+    local data = file:read("*a") or ""
+    file:close()
+    return data
+end
+
+AutoFeedback.Helper.RemoveFile = function(path)
+    pcall(os.remove, path)
+end
+
+-- ============================================================================
+-- ✅ DEDUP HELPERS
+-- ============================================================================
+
+local function MakeDedupKey(bid, path)
+    return tostring(bid or 0) .. "|" .. tostring(path or "nil")
+end
+
+AutoFeedback.Helper.IsAlreadySent = function(bid, path)
+    local key = MakeDedupKey(bid, path)
+    local t = _G.__DJTeamSentCache[key]
+    if not t then return false end
+    if os.time() - t > AutoFeedback.Config.DedupWindow then
+        _G.__DJTeamSentCache[key] = nil
+        return false
+    end
+    return true
+end
+
+AutoFeedback.Helper.MarkSent = function(bid, path)
+    _G.__DJTeamSentCache[MakeDedupKey(bid, path)] = os.time()
+end
+
+AutoFeedback.Helper.IsProcessing = function(bid, path)
+    return _G.__DJTeamProcessing[MakeDedupKey(bid, path)] == true
+end
+
+AutoFeedback.Helper.LockProcessing = function(bid, path)
+    _G.__DJTeamProcessing[MakeDedupKey(bid, path)] = true
+end
+
+AutoFeedback.Helper.UnlockProcessing = function(bid, path)
+    _G.__DJTeamProcessing[MakeDedupKey(bid, path)] = nil
+end
+
+AutoFeedback.Helper.CleanupDedupCache = function()
+    local now = os.time()
+    local w = AutoFeedback.Config.DedupWindow
+    for k, t in pairs(_G.__DJTeamSentCache) do
+        if now - t > w then _G.__DJTeamSentCache[k] = nil end
+    end
+    for k, t in pairs(_G.__DJTeamRetryCount) do
+        if type(t) == "table" and now - (t.ts or 0) > w then
+            _G.__DJTeamRetryCount[k] = nil
+        end
+    end
+end
+
+-- ============================================================================
+-- RANK HELPERS
+-- ============================================================================
+
+AutoFeedback.Helper.GetRankName = function(rank)
+    if not rank or rank <= 0 then return "Unknown" end
+    if rank < 1700 then return "Bronze" end
+    if rank < 2200 then return "Silver" end
+    if rank < 2700 then return "Gold" end
+    if rank < 3200 then return "Platinum" end
+    if rank < 3700 then return "Diamond" end
+    if rank < 4200 then return "Crown" end
+    if rank < 4700 then return "Ace" end
+    if rank < 5200 then return "Ace Master" end
+    if rank < 5600 then return "Ace Dominator" end
+    return "Conqueror"
+end
+
+AutoFeedback.Helper.MaskUID = function(uid)
+    uid = tostring(uid)
+    if #uid <= 3 then return uid:sub(1, 1) .. "*" end
+    return uid:sub(1, 2) .. string.rep("*", #uid - 3) .. uid:sub(-1)
+end
+
+AutoFeedback.Helper.MaskName = function(name)
+    name = tostring(name)
+    if #name <= 2 then return name:sub(1, 1) .. "*" end
+    return name:sub(1, 2) .. string.rep("*", #name - 3) .. name:sub(-1)
+end
+
+-- ============================================================================
+-- PLAYER INFO / RANK / BATTLE ID / KILLS
+-- ============================================================================
+
+AutoFeedback.Helper.GetPlayerInfo = function()
+    local playerName = "Unknown"
+    local playerUID = "0"
+    pcall(function()
+        local roleData = _G.DataMgr and _G.DataMgr.roleData
+        if roleData then
+            if roleData.roleName then playerName = tostring(roleData.roleName)
+            elseif roleData.name then playerName = tostring(roleData.name)
+            elseif roleData.nickName then playerName = tostring(roleData.nickName) end
+            if roleData.uid then playerUID = tostring(roleData.uid)
+            elseif roleData.player_uid then playerUID = tostring(roleData.player_uid)
+            elseif roleData.roleID then playerUID = tostring(roleData.roleID) end
+        end
+    end)
+    return playerName, playerUID
+end
+
+AutoFeedback.Helper.GetRankAndSegment = function()
+    local rank = 0
+    local segment = 0
+    pcall(function()
+        local brd = _G.BP_STRUCT_BattleResultData
+        local rating = brd and (brd.rating or brd.BP_STRUCT_BTRating)
+        if rating then
+            rank = tonumber(rating.rank_rating or rating.RankRating) or 0
+            segment = tonumber(rating.new_segment or rating.NewSegment) or 0
+        end
+        if rank == 0 and brd then
+            rank = tonumber(brd.rank_rating or brd.RankRating or brd.rankRating) or 0
+        end
+        if rank == 0 then
+            local roleData = _G.DataMgr and _G.DataMgr.roleData
+            if roleData and roleData.segment_rating then
+                for _, value in pairs(roleData.segment_rating) do
+                    if type(value) == "table" then
+                        for _, nv in pairs(value) do
+                            if type(nv) == "number" and nv > rank then rank = nv end
+                        end
+                    elseif type(value) == "number" and value > rank then
+                        rank = value
+                    end
+                end
+            end
+        end
+    end)
+    return rank, segment
+end
+
+AutoFeedback.Helper.GetBattleId = function()
+    local bid = 0
+    pcall(function()
+        local brd = _G.BP_STRUCT_BattleResultData
+        if brd then
+            bid = tonumber(brd.battle_id or brd.BattleId) or 0
+        end
+    end)
+    return bid
+end
+
+AutoFeedback.Helper.GetWinnerKills = function()
+    local kills = 0
+    pcall(function()
+        local brd = _G.BP_STRUCT_BattleResultData
+        if brd then
+            kills = tonumber(brd.person_kill or brd.BP_mykill or brd.kill_num) or 0
+        end
+        if kills == 0 then
+            local likeUtil = AutoFeedback.Helper.GetModule(
+                "GameLua.Mod.BaseMod.Client.Like.IngameLikeUtilClient")
+            if likeUtil and type(likeUtil.GetMyPlayerState) == "function" then
+                local pState = likeUtil:GetMyPlayerState()
+                if pState and pState.Kills then kills = tonumber(pState.Kills) or 0 end
+            end
+        end
+    end)
+    return kills
+end
+
+-- ============================================================================
+-- HUD CONTROLLER
+-- ============================================================================
+
+AutoFeedback.Helper.CreateHudController = function()
+    local hidden = {}
+    local HudNames = {
+        "BattleChat_UIBP", "Chat_UIBP", "ChatMsg_UIBP", "TeamAvatar_UIBP",
+        "Team_UIBP", "VoiceChat_UIBP", "MiniMap_UIBP", "Bag_UIBP",
+        "PickUp_UIBP", "PickUpList_UIBP", "SystemChat_UIBP", "InGameChat_UIBP",
+        "InGameChatPanel_UIBP", "KillFeed_UIBP", "Elimination_UIBP",
+        "ChatHUD_UIBP", "ChatPanel_UIBP", "MainHUD_UIBP", "BattleHUD_UIBP"
+    }
+    return function(hide)
+        local UIManager = _G.UIManager
+        if not UIManager then return end
+        if hide then
+            for _, name in ipairs(HudNames) do
+                local config
+                if UIManager.UI_Config_InGame and UIManager.UI_Config_InGame[name] then
+                    config = UIManager.UI_Config_InGame[name]
+                elseif UIManager.UI_Config and UIManager.UI_Config[name] then
+                    config = UIManager.UI_Config[name]
+                end
+                if config then
+                    local view = type(UIManager.GetUI) == "function" and UIManager.GetUI(config) or nil
+                    if view then
+                        pcall(function()
+                            if type(view.SetVisibility) == "function" then view:SetVisibility(2)
+                            elseif view.UIRoot and type(view.UIRoot.SetVisibility) == "function" then
+                                view.UIRoot:SetVisibility(2) end
+                        end)
+                        table.insert(hidden, {config = config, view = view})
+                    end
+                end
+            end
+            return
+        end
+        for _, item in ipairs(hidden) do
+            pcall(function()
+                if item.view and type(item.view.SetVisibility) == "function" then
+                    item.view:SetVisibility(0)
+                elseif item.view and item.view.UIRoot and type(item.view.UIRoot.SetVisibility) == "function" then
+                    item.view.UIRoot:SetVisibility(0)
+                end
+            end)
+        end
+        hidden = {}
+    end
+end
+
+-- ============================================================================
+-- SCREENSHOT DIRECTORY
+-- ============================================================================
+
+AutoFeedback.Helper.GetScreenshotDirectory = function()
+    local funcUtil = AutoFeedback.Helper.GetModule("common.func_util")
+    if funcUtil and type(funcUtil.GetDir) == "function" then
+        local savedDir = funcUtil.GetDir("Saved")
+        if savedDir and savedDir ~= "" then return savedDir .. "/" end
+    end
+    local AppUtil = AutoFeedback.Helper.GetModule("common.app_util") or _G.AppUtil
+    local currentPkg = nil
+    pcall(function()
+        if AppUtil and type(AppUtil.GetPackageName) == "function" then
+            currentPkg = AppUtil.GetPackageName()
+        end
+    end)
+    local directories = {}
+    if currentPkg and currentPkg ~= "" then
+        table.insert(directories, "/storage/emulated/0/Android/data/" .. currentPkg ..
+            "/files/UE4Game/ShadowTrackerExtra/ShadowTrackerExtra/Saved/")
+    end
+    local packages = {"com.tencent.ig", "com.vng.pubgmobile", "com.pubg.krmobile",
+                      "com.rekoo.pubgm", "com.pubg.imobile", "com.tencent.igfit"}
+    for _, pkg in ipairs(packages) do
+        if pkg ~= currentPkg then
+            table.insert(directories, "/storage/emulated/0/Android/data/" .. pkg ..
+                "/files/UE4Game/ShadowTrackerExtra/ShadowTrackerExtra/Saved/")
+        end
+    end
+    table.insert(directories, "/storage/emulated/0/")
+    for _, dir in ipairs(directories) do
+        local success = false
+        pcall(function()
+            local testPath = dir .. "test_DJTeam.tmp"
+            local f = io.open(testPath, "w")
+            if f then f:close(); os.remove(testPath); success = true end
+        end)
+        if success then return dir end
+    end
+    return directories[1] or "/storage/emulated/0/"
+end
+
+-- ============================================================================
+-- MODE DETECTOR
+-- ============================================================================
+
+_G.__LastModeName = _G.__LastModeName or ""
+_G.__LastModeInfo = _G.__LastModeInfo or {
+    raw = "", mode = "", view = "", team = "", map = "",
+    battle_type = 0, sub_mode = 0, map_id = 0,
+}
+
+_G.__DJTeamModeStorage = _G.__DJTeamModeStorage or {
+    mode = "", timestamp = 0, battle_id = 0, sub_mode = 0,
+}
+
+local SubModeMap = {
+    [2001] = "Classic Solo",     [2002] = "Classic Duo",     [2003] = "Classic Squad",
+    [2101] = "Ranked Solo",      [2102] = "Ranked Duo",      [2103] = "Ranked Squad",
+    [2201] = "Arena Solo",       [2202] = "Arena Duo",       [2203] = "Arena Squad",
+    [2301] = "EvoGround Solo",   [2302] = "EvoGround Duo",   [2303] = "EvoGround Squad",
+    [2311] = "Unranked Solo",    [2312] = "Unranked Duo",    [2313] = "Unranked Squad",
+    [2401] = "Metro Solo",       [2402] = "Metro Duo",       [2403] = "Metro Squad",
+    [2501] = "Payload Solo",     [2502] = "Payload Duo",     [2503] = "Payload Squad",
+    [2601] = "Zombie Solo",      [2602] = "Zombie Duo",      [2603] = "Zombie Squad",
+}
+
+local MapIdMap = {
+    [5001] = "Erangel", [5002] = "Miramar", [5003] = "Sanhok",
+    [5004] = "Vikendi", [5005] = "Livik",   [5006] = "Karakin",
+    [5007] = "Nusa",    [5008] = "Haven",
+    [5020] = "Arena",   [5021] = "Warehouse", [5022] = "Arena", [5023] = "Arena",
+}
+
+local function ParseTeamModeName(rawName)
+    if not rawName or rawName == "" then return nil end
+    local info = { raw = rawName, mode = "", view = "", team = "", map = "" }
+    local view = rawName:match("%((%u+)%)")
+    if view then info.view = view end
+    local parts = {}
+    for part in rawName:gmatch("([^%-]+)") do
+        local trimmed = part:gsub("^%s+", ""):gsub("%s+$", "")
+        if trimmed ~= "" then table.insert(parts, trimmed) end
+    end
+    if parts[1] then info.mode = parts[1]:gsub("%s*%b()", ""):gsub("^%s+", ""):gsub("%s+$", "") end
+    if parts[2] then info.team = parts[2] end
+    if parts[3] then info.map = parts[3] end
+    return info
+end
+
+AutoFeedback.Helper.GetModeFromGameplay = function()
+    local modeName = ""
+    local subMode, mapId = 0, 0
+    local current_battle_id = AutoFeedback.Helper.GetBattleId()
+
+    pcall(function()
+        local brd = _G.BP_STRUCT_BattleResultData
+        if not brd then return end
+        modeName = brd.TeamModeName or brd.BP_TeamModeName
+                or brd.ModeName or brd.mode_name or ""
+        subMode = tonumber(brd.sub_mode_group or brd.sub_mode or brd.SubModeId) or 0
+        mapId   = tonumber(brd.map_id or brd.MapId) or 0
+    end)
+    if modeName ~= "" then return modeName end
+
+    if current_battle_id > 0 and _G.__DJTeamModeCache[current_battle_id] then
+        return _G.__DJTeamModeCache[current_battle_id].mode
+    end
+
+    local storage = _G.__DJTeamModeStorage
+    if storage and storage.mode ~= "" then
+        local age = os.time() - (storage.timestamp or 0)
+        local same_match = (current_battle_id > 0 and storage.battle_id == current_battle_id)
+            or (current_battle_id == 0)
+        if age < 900 and same_match then return storage.mode end
+    end
+
+    if _G.__LastModeName and _G.__LastModeName ~= "" then return _G.__LastModeName end
+
+    if subMode > 0 then
+        return (SubModeMap[subMode] or ("Mode " .. subMode))
+             .. " - Unknown - " .. (MapIdMap[mapId] or ("Map " .. mapId))
+    end
+
+    return ""
+end
+
+AutoFeedback.Helper.GetFormattedMode = function()
+    local freshName = AutoFeedback.Helper.GetModeFromGameplay()
+    if freshName and freshName ~= "" then
+        _G.__LastModeName = freshName
+        local info = ParseTeamModeName(freshName)
+        if info and info.mode ~= "" then
+            _G.__LastModeInfo = info
+            return string.format("%s (%s) - %s - %s",
+                info.mode,
+                info.view ~= "" and info.view or "TPP",
+                info.team ~= "" and info.team or "Solo",
+                info.map  ~= "" and info.map  or "Unknown")
+        end
+        return freshName
+    end
+    local info = _G.__LastModeInfo
+    if info and info.mode and info.mode ~= "" then
+        return string.format("%s (%s) - %s - %s",
+            info.mode,
+            info.view ~= "" and info.view or "TPP",
+            info.team ~= "" and info.team or "Solo",
+            info.map  ~= "" and info.map  or "Unknown")
+    end
+    return "Mode Unknown"
+end
+
+-- ============================================================================
+-- TEMPLATE CAPTION
+-- ============================================================================
+
+local FeedbackCaptionTemplate =
+    "<b>🏆 ✨ ZenXAHMAD FEEDBACK✨ 🏆</b>\n\n" ..
+    "<b>👤 PLAYER INFO</b>\n" ..
+    "<b>├─ Name   :</b> <b>%s</b>\n" ..
+    "<b>├─ UID    :</b> <b>%s</b>\n" ..
+    "<b>└─ Time   :</b> <b>%s</b>\n\n" ..
+    "<b>🎮 MATCH INFO</b>\n" ..
+    "<b>├─ Mode   :</b> <b>%s</b>\n" ..
+    "<b>├─ Result :</b> <b>🎯 %d Kills 🍗</b>\n" ..
+    "<b>├─ Rank   :</b> <b>%s</b>\n" ..
+    "<b>└─ Source By :</b> <b>@ZenXAHMAD ⚡</b>\n\n" ..
+    "<b>🔥 STATUS : ACTIVE &amp; SECURE 🔥</b>"
+
+local function EscapeFeedbackHtml(value)
+    return tostring(value or ""):gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;")
+end
+
+-- ============================================================================
+-- ✅ SEND FEEDBACK NOW — dengan dedup + lock + retry
+-- ============================================================================
+
+AutoFeedback.Helper.SendFeedbackNow = function(path, kills, rank, segment, modeOverride, battleIdOverride)
+    local bid = tonumber(battleIdOverride) or 0
+    local key = MakeDedupKey(bid, path)
+
+    if bid == 0 then
+        return false
+    end
+
+    if AutoFeedback.Helper.IsAlreadySent(bid, path) then
+        return true
+    end
+
+    if AutoFeedback.Helper.IsProcessing(bid, path) then
+        return false
+    end
+    AutoFeedback.Helper.LockProcessing(bid, path)
+
+    local rc = _G.__DJTeamRetryCount[key]
+    if not rc then
+        rc = { count = 0, ts = os.time() }
+        _G.__DJTeamRetryCount[key] = rc
+    end
+    rc.count = rc.count + 1
+    if rc.count > AutoFeedback.Config.MaxRetry then
+        AutoFeedback.Helper.UnlockProcessing(bid, path)
+        AutoFeedback.Helper.Notify('[ZenXAHMAD] Feedback retries exhausted')
+        if path then AutoFeedback.Helper.RemoveFile(path) end
+        return true
+    end
+
+    local ok, err = pcall(function()
+        kills   = tonumber(kills) or 0
+        rank    = tonumber(rank) or 0
+        segment = tonumber(segment) or 0
+
+        local playerName, playerUID = AutoFeedback.Helper.GetPlayerInfo()
+        local censoredName = AutoFeedback.Helper.MaskName(playerName)
+        local censoredUID  = AutoFeedback.Helper.MaskUID(playerUID)
+
+        local formattedMode
+        if modeOverride and modeOverride ~= "" then
+            local info = ParseTeamModeName(modeOverride)
+            if info and info.mode ~= "" then
+                formattedMode = string.format("%s (%s) - %s - %s",
+                    info.mode,
+                    info.view ~= "" and info.view or "TPP",
+                    info.team ~= "" and info.team or "Solo",
+                    info.map  ~= "" and info.map  or "Unknown")
+            else
+                formattedMode = modeOverride
+            end
+        else
+            formattedMode = AutoFeedback.Helper.GetFormattedMode()
+        end
+
+        local caption = string.format(
+            FeedbackCaptionTemplate,
+            EscapeFeedbackHtml(censoredName), EscapeFeedbackHtml(censoredUID),
+            os.date("%H:%M:%S | %d/%m/%Y"),
+            EscapeFeedbackHtml(formattedMode:gsub("Mode Klasik", "Classic Mode")), kills,
+            EscapeFeedbackHtml(AutoFeedback.Helper.GetRankName(rank)))
+
+        local file_removed = false
+        local function safe_remove()
+            if not file_removed and path then
+                file_removed = true
+                AutoFeedback.Helper.RemoveFile(path)
+            end
+        end
+
+        local imageData = ""
+        if path then imageData = AutoFeedback.Helper.ReadFile(path) end
+
+        local httpManager = AutoFeedback.Helper.GetModule("client.slua.logic.http.http_manager")
+        if not httpManager or type(httpManager.Post) ~= "function" then
+            AutoFeedback.Helper.Notify("[ZenXAHMAD] HTTP not found!")
+            AutoFeedback.Helper.UnlockProcessing(bid, path)
+            return
+        end
+
+        AutoFeedback.Helper.Notify("[ZenXAHMAD] Uploading...")
+
+        local encodedCaption = AutoFeedback.Helper.UrlEncode(caption)
+        local encodedImage = ""
+        if #imageData > 0 then
+            encodedImage = AutoFeedback.Helper.Base64Encode(imageData)
+            encodedImage = encodedImage:gsub("%+", "%%2B"):gsub("/", "%%2F"):gsub("=", "%%3D")
+        end
+
+        local body
+        if #encodedImage > 0 then
+            body = "base64_image=" .. encodedImage .. "&caption=" .. encodedCaption
+        else
+            body = "caption=" .. encodedCaption
+        end
+
+        local postOk, postErr = pcall(function()
+            httpManager:Post(
+                AutoFeedback.Config.ServerURL,
+                {["Content-Type"] = "application/x-www-form-urlencoded"},
+                body, nil,
+                function(success, _, response, errorMessage)
+                    pcall(function()
+                        local respStr = tostring(response or "")
+                        local errStr = tostring(errorMessage or "")
+                        if success and respStr:find('"status":%s*true') then
+                            AutoFeedback.Helper.Notify("[ZenXAHMAD] ✅ Sent!")
+                            AutoFeedback.Helper.MarkSent(bid, path)
+                            _G.__DJTeamRetryCount[key] = nil
+                            safe_remove()
+                        else
+                            AutoFeedback.Helper.Notify("[ZenXAHMAD] ❌ Error: " ..
+                                (respStr ~= "" and respStr or errStr):sub(1, 50))
+                        end
+                        AutoFeedback.Helper.UnlockProcessing(bid, path)
+                    end)
+                end,
+                60)
+        end)
+
+        if not postOk then
+            AutoFeedback.Helper.UnlockProcessing(bid, path)
+        end
+
+        local ticker = AutoFeedback.Helper.GetModule("common.time_ticker")
+        if ticker and ticker.AddTimerOnce then
+            ticker.AddTimerOnce(70.0, function()
+                AutoFeedback.Helper.UnlockProcessing(bid, path)
+            end)
+        end
+    end)
+
+    if not ok then
+        AutoFeedback.Helper.UnlockProcessing(bid, path)
+    end
+
+    return AutoFeedback.Helper.IsAlreadySent(bid,path)
+end
+
+function AutoFeedback.SendFeedback(path, kills, rank, segment)
+    return AutoFeedback.Helper.SendFeedbackNow(path, kills, rank, segment, nil, 0)
+end
+
+-- ============================================================================
+-- ✅ PUSH TO QUEUE
+-- ============================================================================
+
+AutoFeedback.Helper.PushToQueue = function(path, kills, rank, segment, resultBid)
+    local bid = tonumber(resultBid) or AutoFeedback.Helper.GetBattleId()
+
+    if bid == 0 and _G.__DJTeamModeStorage and _G.__DJTeamModeStorage.battle_id then
+        bid = tonumber(_G.__DJTeamModeStorage.battle_id) or 0
+    end
+
+    if bid > 0 and AutoFeedback.Helper.IsAlreadySent(bid, path) then
+        return false
+    end
+
+    for _, item in ipairs(_G.__DJTeamPendingQueue) do
+        if item.battle_id == bid and item.path == path then
+            return false
+        end
+    end
+
+    table.insert(_G.__DJTeamPendingQueue, {
+        battle_id = bid,
+        path      = path,
+        kills     = kills,
+        rank      = rank,
+        segment   = segment,
+        ts        = os.time(),
+    })
+
+    AutoFeedback.Helper.StartQueueWorker()
+    return true
+end
+
+-- ============================================================================
+-- ✅ START QUEUE WORKER (single instance)
+-- ============================================================================
+
+AutoFeedback.Helper.StartQueueWorker = function()
+    if _G.__DJTeamWorkerTimerInstalled then
+        return
+    end
+
+    local ticker = AutoFeedback.Helper.GetModule("common.time_ticker")
+    if not ticker then return end
+
+    if type(ticker.AddTimerLoop) == "function" then
+        local ok = pcall(function()
+            ticker.AddTimerLoop(function()
+                local now = os.time()
+                if now - _G.__DJTeamLastProcessQueue >= AutoFeedback.Config.WorkerInterval then
+                    _G.__DJTeamLastProcessQueue = now
+                    pcall(AutoFeedback.Helper.ProcessQueue)
+                end
+            end, AutoFeedback.Config.WorkerInterval)
+        end)
+        if ok then
+            _G.__DJTeamWorkerTimerInstalled = true
+            return
+        end
+    end
+
+    if type(ticker.AddTimerOnce) == "function" then
+        local function tick()
+            local now = os.time()
+            if now - _G.__DJTeamLastProcessQueue >= AutoFeedback.Config.WorkerInterval then
+                _G.__DJTeamLastProcessQueue = now
+                pcall(AutoFeedback.Helper.ProcessQueue)
+            end
+            local t = AutoFeedback.Helper.GetModule("common.time_ticker")
+            if t and t.AddTimerOnce then
+                pcall(t.AddTimerOnce, AutoFeedback.Config.WorkerInterval, tick)
+            end
+        end
+        local ok = pcall(ticker.AddTimerOnce, AutoFeedback.Config.WorkerInterval, tick)
+        if ok then
+            _G.__DJTeamWorkerTimerInstalled = true
+            return
+        end
+    end
+end
+
+-- ============================================================================
+-- ✅ PROCESS QUEUE
+-- ============================================================================
+
+AutoFeedback.Helper.ProcessQueue = function()
+    if _G.__DJTeamWorkerRunning then
+        return
+    end
+    _G.__DJTeamWorkerRunning = true
+
+    local now = os.time()
+    local i = 1
+
+    while i <= #_G.__DJTeamPendingQueue do
+        local item = _G.__DJTeamPendingQueue[i]
+        local aged = now - item.ts
+
+        local cached = nil
+        if item.battle_id > 0 then
+            cached = _G.__DJTeamModeCache[item.battle_id]
+        end
+
+        if not cached and _G.__DJTeamModeCache["__latest__"] then
+            local latest = _G.__DJTeamModeCache["__latest__"]
+            if math.abs(latest.ts - item.ts) < 30 then
+                cached = latest
+            end
+        end
+
+        if cached and cached.mode and cached.mode ~= "" then
+            local sent = AutoFeedback.Helper.SendFeedbackNow(
+                item.path, item.kills, item.rank, item.segment,
+                cached.mode, item.battle_id)
+
+            if sent then
+                table.remove(_G.__DJTeamPendingQueue, i)
+                if item.battle_id > 0 then
+                    _G.__DJTeamModeCache[item.battle_id] = nil
+                end
+            else
+                i = i + 1
+            end
+
+        elseif aged >= AutoFeedback.Config.ModeWaitTimeout then
+            local fallbackMode = (_G.__LastModeName ~= "" and _G.__LastModeName) or "Mode Unknown"
+            local sent = AutoFeedback.Helper.SendFeedbackNow(
+                item.path, item.kills, item.rank, item.segment,
+                fallbackMode, item.battle_id)
+
+            if sent then
+                table.remove(_G.__DJTeamPendingQueue, i)
+            else
+                i = i + 1
+            end
+        else
+            i = i + 1
+        end
+    end
+
+    _G.__DJTeamWorkerRunning = false
+end
+
+-- ============================================================================
+-- CAPTURE AND PUSH TO QUEUE
+-- ============================================================================
+
+AutoFeedback.Helper.CaptureAndSend = function(kills, rank, segment, resultBid)
+    local dir = AutoFeedback.Helper.GetScreenshotDirectory()
+    local path = dir .. string.format("DJTeam_%s.jpg", os.time())
+
+    local ScreenshotMaker = import("ScreenshotMaker")
+    if not ScreenshotMaker then
+        AutoFeedback.Helper.PushToQueue(nil, kills, rank, segment, resultBid)
+        return
+    end
+
+    local uiUtil = AutoFeedback.Helper.GetModule("client.common.ui_util")
+    local gameInstance = uiUtil and uiUtil.GetGameInstance and uiUtil.GetGameInstance()
+    local enginePreTick = gameInstance and gameInstance.EnginePreTick
+
+    if not enginePreTick or type(enginePreTick.Add) ~= "function" then
+        AutoFeedback.Helper.PushToQueue(nil, kills, rank, segment, resultBid)
+        return
+    end
+
+    local fired=false
+    local handle
+    handle=enginePreTick:Add(function()
+        if fired then return end
+        fired=true
+        if handle~=nil and type(enginePreTick.Remove)=="function" then pcall(enginePreTick.Remove,enginePreTick,handle) end
+        local actualPath = ScreenshotMaker.MakePictureByName(path, true)
+        if actualPath and actualPath ~= "" then path = actualPath end
+
+        local attempts = 0
+        local function CheckCapture()
+            attempts = attempts + 1
+            local captured = false
+            pcall(function() captured = ScreenshotMaker.HasCaptured(path) end)
+
+            if captured then
+                pcall(ScreenshotMaker.ResizePicture, path, 0.6, path)
+
+                local ticker = AutoFeedback.Helper.GetModule("common.time_ticker")
+                if ticker and ticker.AddTimerOnce then
+                    ticker.AddTimerOnce(2.0, function()
+                        if #AutoFeedback.Helper.ReadFile(path) > 0 then
+                            AutoFeedback.Helper.PushToQueue(path, kills, rank, segment, resultBid)
+                        else
+                            AutoFeedback.Helper.PushToQueue(nil, kills, rank, segment, resultBid)
+                        end
+                    end)
+                else
+                    AutoFeedback.Helper.PushToQueue(path, kills, rank, segment, resultBid)
+                end
+            elseif attempts < 15 then
+                local ticker = AutoFeedback.Helper.GetModule("common.time_ticker")
+                if ticker and ticker.AddTimerOnce then
+                    ticker.AddTimerOnce(1, CheckCapture)
+                end
+            else
+                AutoFeedback.Helper.PushToQueue(nil, kills, rank, segment, resultBid)
+            end
+        end
+
+        local ticker = AutoFeedback.Helper.GetModule("common.time_ticker")
+        if ticker and ticker.AddTimerOnce then
+            ticker.AddTimerOnce(1, CheckCapture)
+        end
+    end)
+end
+
+-- ============================================================================
+-- INSTALL HOOKS
+-- ============================================================================
+
+AutoFeedback.Helper.InstallHooks = function()
+    local ok, err = pcall(function()
+        local UIManager = _G.UIManager
+        if not UIManager or not UIManager.ShowUI then
+            return
+        end
+        if UIManager.__DJTeamHooked then
+            return
+        end
+
+        local originalShowUI = UIManager.ShowUI
+        UIManager.ShowUI = function(config, params, ...)
+            local result = originalShowUI(config, params, ...)
+
+            pcall(function()
+                local ctype = type(config)
+                local cname = "?"
+                if ctype == "string" then
+                    cname = config
+                elseif ctype == "table" then
+                    cname = tostring(config.name or config.Path or config.UIName
+                        or config.__name or "table:" .. tostring(config))
+                end
+
+                local cname_lower = cname:lower()
+
+                if type(params) == "table" then
+                    local modeName = params.BP_TeamModeName or params.TeamModeName
+                    if modeName and modeName ~= "" then
+                        local battle_id = tonumber(params.battle_id or params.BattleId) or 0
+
+                        if battle_id > 0 then
+                            _G.__DJTeamModeCache[battle_id] = {
+                                mode = modeName,
+                                ts   = os.time(),
+                            }
+                        else
+                            _G.__DJTeamModeCache["__latest__"] = {
+                                mode = modeName,
+                                ts   = os.time(),
+                            }
+                        end
+
+                        _G.__DJTeamModeStorage.mode = modeName
+                        _G.__DJTeamModeStorage.timestamp = os.time()
+                        _G.__DJTeamModeStorage.battle_id = battle_id
+                        _G.__DJTeamModeStorage.sub_mode = tonumber(params.sub_mode or params.SubModeId) or 0
+                        _G.__LastModeName = modeName
+                    end
+                end
+
+                local inGameConfig = UIManager.UI_Config_InGame
+                inGameConfig = inGameConfig or {}
+
+                local isBattleResultUI = false
+                if config == inGameConfig.GameOverCountDown_UIBP then isBattleResultUI = true
+                elseif config == inGameConfig.BattleResult_UIBP then isBattleResultUI = true
+                elseif config == inGameConfig.BattleResultRanking_UIBP then isBattleResultUI = true
+                elseif config == inGameConfig.BattleResultShowMVP_UIBP then isBattleResultUI = true
+                end
+
+                if not isBattleResultUI and cname ~= "?" then
+                    if cname_lower:find("battleresult") or cname_lower:find("gameovercountdown")
+                        or cname_lower:find("resultsranking") or cname_lower:find("resultshowmvp")
+                        or cname_lower:find("arenaresult") or cname_lower:find("tdmresult") then
+                        isBattleResultUI = true
+                    end
+                end
+
+                if isBattleResultUI then
+                    local isWinner = false
+                    if type(params) == "table" then
+                        local reason=type(params.Reason)=='string' and params.Reason:lower() or ''
+                        if reason == "win" or reason == "victory" or params.ShowedWinLogo == true
+                            or params.isWin == true or params.IsWin == true or params.bIsWin == true
+                            or params.isWinner == true or params.bIsWinner == true or params.bVictory == true then
+                            isWinner = true
+                        elseif tonumber(params.team_rank or params.TeamRank) == 1 then
+                            isWinner = true
+                        end
+                    end
+
+                    if AutoFeedback.Config.TestMode then
+                        isWinner = true
+                    end
+
+                    if isWinner then
+                        -- Prefer result-specific IDs. If TDM exposes none, use a local
+                        -- positive synthetic ID; coalesce result screens for 30 seconds.
+                        local bid=0
+                        if type(params)=='table' then bid=tonumber(params.battle_id or params.BattleId or params.battleId) or 0 end
+                        if bid<=0 then bid=AutoFeedback.Helper.GetBattleId() end
+                        if bid<=0 then
+                            local now=os.time()
+                            local old=_G.__JinshiFeedbackSynthetic
+                            if old and now-old.ts<30 then bid=old.id else
+                                _G.__JinshiFeedbackSequence=(_G.__JinshiFeedbackSequence or 0)+1
+                                bid=now*1000+(_G.__JinshiFeedbackSequence%1000)
+                                _G.__JinshiFeedbackSynthetic={id=bid,ts=now}
+                            end
+                        end
+                        local triggerKey="trigger_"..tostring(bid)
+                        if _G.__DJTeamSentCache[triggerKey] then return end
+                        _G.__DJTeamSentCache[triggerKey]=os.time()
+                        local ticker=AutoFeedback.Helper.GetModule("common.time_ticker")
+                        local function processResult()
+                            local kills=AutoFeedback.Helper.GetWinnerKills()
+                            if type(params)=='table' then
+                                kills=tonumber(params.person_kill or params.BP_mykill or params.kill_num
+                                    or params.Kills or params.kills or params.killCount) or kills
+                            end
+                            AutoFeedback.ProcessWin(kills,bid)
+                        end
+                        if ticker and ticker.AddTimerOnce then ticker.AddTimerOnce(2.0,processResult)
+                        else processResult() end
+                    end
+                end
+            end)
+
+            return result
+        end
+
+        pcall(function()
+            if UIManager.GetUI and not UIManager.__DJTeamGetUIHooked then
+                local origGetUI = UIManager.GetUI
+                UIManager.GetUI = function(self, config, ...)
+                    local result = origGetUI(self, config, ...)
+                    return result
+                end
+                UIManager.__DJTeamGetUIHooked = true
+            end
+        end)
+
+        UIManager.__DJTeamHooked = true
+        AutoFeedback.Hooked = true
+    end)
+
+    -- HOOK 3: BattleResultDataLogic
+    pcall(function()
+        local resultLogic = AutoFeedback.Helper.GetModule(
+            "GameLua.Mod.BaseMod.Client.BattleResult.BattleResultData.BattleResultDataLogic", false)
+        if resultLogic and type(resultLogic.GetBattleResultData) == "function"
+            and not resultLogic.__DJTeamHooked then
+            local origGet = resultLogic.GetBattleResultData
+            resultLogic.GetBattleResultData = function(self, ...)
+                local result = origGet(self, ...)
+                pcall(function()
+                    if result then
+                        local modeName = result.TeamModeName or result.BP_TeamModeName
+                        if modeName and modeName ~= "" then
+                            local bid = tonumber(result.battle_id or result.BattleId) or 0
+                            if bid > 0 then
+                                _G.__DJTeamModeCache[bid] = { mode = modeName, ts = os.time() }
+                            else
+                                _G.__DJTeamModeCache["__latest__"] = { mode = modeName, ts = os.time() }
+                            end
+                            _G.__DJTeamModeStorage.mode = modeName
+                            _G.__DJTeamModeStorage.timestamp = os.time()
+                            _G.__LastModeName = modeName
+                        end
+                    end
+                end)
+                return result
+            end
+            resultLogic.__DJTeamHooked = true
+        end
+    end)
+end
+
+-- ============================================================================
+-- PROCESS WIN
+-- ============================================================================
+
+function AutoFeedback.ProcessWin(kills, resultBid)
+    kills = tonumber(kills) or 0
+    local rank, segment = AutoFeedback.Helper.GetRankAndSegment()
+
+    if AutoFeedback.Config.TestMode then
+        if kills <= 0 then kills = 3 end
+        if rank < 1700 then rank = 4200 end
+    end
+    -- All confirmed wins, regardless of kill count or rank; TDM often has no rank.
+    AutoFeedback.Helper.Notify("[ZenXAHMAD] Processing...")
+
+    if not AutoFeedback.Config.RequireScreenshot then
+        AutoFeedback.Helper.PushToQueue(nil, kills, rank, segment, resultBid)
+        return
+    end
+
+    local setHudHidden = AutoFeedback.Helper.CreateHudController()
+    if setHudHidden then
+        setHudHidden(true)
+        local ticker=AutoFeedback.Helper.GetModule("common.time_ticker")
+        if ticker and ticker.AddTimerOnce then
+            local ok=pcall(ticker.AddTimerOnce,3.0,function() pcall(setHudHidden,false) end)
+            if not ok then pcall(setHudHidden,false) end
+        else pcall(setHudHidden,false) end
+    end
+    local ok,err=pcall(AutoFeedback.Helper.CaptureAndSend,kills,rank,segment,resultBid)
+    if not ok then
+        AutoFeedback.Helper.Notify('[ZenXAHMAD] Screenshot unavailable; sending text')
+        AutoFeedback.Helper.PushToQueue(nil,kills,rank,segment,resultBid)
+    end
+end
+
+-- ============================================================================
+-- INSTALL
+-- ============================================================================
+
+function AutoFeedback.Install()
+    _G.__DJTeamWorkerTimerInstalled = false
+    _G.__DJTeamWorkerRunning = false
+    _G.__DJTeamLastProcessQueue = 0
+
+    local ticker = AutoFeedback.Helper.GetModule("common.time_ticker")
+
+    if ticker and type(ticker.AddTimerOnce) == "function" then
+        ticker.AddTimerOnce(0.1, function()
+            AutoFeedback.Helper.InstallHooks()
+            AutoFeedback.Helper.StartQueueWorker()
+            local attempts=0
+            local function retryHooks()
+                attempts=attempts+1
+                if not AutoFeedback.Hooked then pcall(AutoFeedback.Helper.InstallHooks) end
+                if not _G.__DJTeamWorkerTimerInstalled then pcall(AutoFeedback.Helper.StartQueueWorker) end
+                if attempts<30 and (not AutoFeedback.Hooked or not _G.__DJTeamWorkerTimerInstalled) then
+                    pcall(ticker.AddTimerOnce,2.0,retryHooks)
+                end
+            end
+            if not AutoFeedback.Hooked or not _G.__DJTeamWorkerTimerInstalled then
+                pcall(ticker.AddTimerOnce,2.0,retryHooks)
+            end
+        end)
+    else
+        AutoFeedback.Helper.InstallHooks()
+        AutoFeedback.Helper.StartQueueWorker()
+    end
+
+    if ticker and type(ticker.AddTimerLoop) == "function" then
+        pcall(function()
+            ticker.AddTimerLoop(function()
+                pcall(AutoFeedback.Helper.CleanupDedupCache)
+            end, 300)
+        end)
+    end
+
+    if AutoFeedback.Config.TestMode and ticker and ticker.AddTimerOnce then
+        ticker.AddTimerOnce(30.0, function()
+            AutoFeedback.ProcessWin(10)
+        end)
+    end
+end
+
+AutoFeedback.Base64Encode = AutoFeedback.Helper.Base64Encode
+AutoFeedback.UrlEncode = AutoFeedback.Helper.UrlEncode
+AutoFeedback.GetRankName = AutoFeedback.Helper.GetRankName
+_G.DJTeam_AutoFeedbackRecovered = AutoFeedback
+
+AutoFeedback.Install()
 -- ↓↓↓ YEH PURANI LINES HAIN — INKO MAT CHHEDO ↓↓↓
 
 local class = require("class")
